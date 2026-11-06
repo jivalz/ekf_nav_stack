@@ -28,7 +28,8 @@ setup(
             'ekfviz = ekfslam.ekfviz:main',
             'ekflocnode = ekfslam.ekflocnode:main',
             'ekflocviz = ekfslam.ekflocviz:main',
-            'teleop = ekfslam.teleop:main'
+            'teleop = ekfslam.teleop:main' , 
+            'ekf_hardware = ekfslam.ekfnode_hardware:main'
         ],
     },
 )
