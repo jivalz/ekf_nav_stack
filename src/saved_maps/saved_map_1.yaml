@@ -1,109 +1,24 @@
+frame: map (arena frame, origin = centre cylinder)
 landmarks:
   - id: 0
     position:
-      x: 4.0840
-      y: 4.0763
-      r: 0.3454
+      x: -0.1411
+      y: 0.0749
+      r: 0.1036
     variance:
-      x: 0.046340
-      y: 0.038032
-      r: 0.000004
+      x: 0.000460
+      y: 0.000437
+      r: 0.000001
+    nearest_ground_truth: 0
+    error_m: 0.1597
   - id: 1
     position:
-      x: 2.0156
-      y: 2.1721
-      r: 0.4341
+      x: -0.6638
+      y: 0.5015
+      r: 0.1086
     variance:
-      x: 0.034424
-      y: 0.030376
-      r: 0.000006
-  - id: 2
-    position:
-      x: -0.9315
-      y: 3.2787
-      r: 0.3450
-    variance:
-      x: 0.040247
-      y: 0.034498
-      r: 0.000011
-  - id: 3
-    position:
-      x: -2.9973
-      y: 1.3570
-      r: 0.2956
-    variance:
-      x: 0.031635
-      y: 0.048028
-      r: 0.000010
-  - id: 4
-    position:
-      x: -0.1095
-      y: -1.7332
-      r: 0.4421
-    variance:
-      x: 0.033737
-      y: 0.031527
-      r: 0.000006
-  - id: 5
-    position:
-      x: -2.1007
-      y: -1.6659
-      r: 0.2961
-    variance:
-      x: 0.033481
-      y: 0.041083
-      r: 0.000008
-  - id: 6
-    position:
-      x: 2.8489
-      y: -2.8200
-      r: 0.2941
-    variance:
-      x: 0.039242
-      y: 0.032492
-      r: 0.000007
-  - id: 7
-    position:
-      x: -4.0561
-      y: -0.6070
-      r: 0.2962
-    variance:
-      x: 0.030699
-      y: 0.058415
-      r: 0.000017
-  - id: 8
-    position:
-      x: -1.1697
-      y: -3.6887
-      r: 0.3451
-    variance:
-      x: 0.045278
-      y: 0.035599
-      r: 0.000007
-  - id: 9
-    position:
-      x: -2.1965
-      y: -4.6492
-      r: 0.2957
-    variance:
-      x: 0.053865
-      y: 0.041779
-      r: 0.000014
-  - id: 10
-    position:
-      x: -5.0800
-      y: -1.5716
-      r: 0.3945
-    variance:
-      x: 0.033149
-      y: 0.070615
-      r: 0.000023
-  - id: 11
-    position:
-      x: -3.1264
-      y: -2.6296
-      r: 0.3911
-    variance:
-      x: 0.038021
-      y: 0.049235
-      r: 0.000012
+      x: 0.000574
+      y: 0.000403
+      r: 0.000001
+    nearest_ground_truth: 1
+    error_m: 0.2388
