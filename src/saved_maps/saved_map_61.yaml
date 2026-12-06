@@ -1,0 +1,24 @@
+frame: map (arena frame, origin = centre cylinder)
+landmarks:
+  - id: 0
+    position:
+      x: -0.9335
+      y: -1.2952
+      r: 0.1010
+    variance:
+      x: 0.000466
+      y: 0.000441
+      r: 0.000000
+    nearest_ground_truth: 0
+    error_m: 1.5965
+  - id: 1
+    position:
+      x: -0.4126
+      y: -1.7224
+      r: 0.1079
+    variance:
+      x: 0.000610
+      y: 0.000401
+      r: 0.000000
+    nearest_ground_truth: 0
+    error_m: 1.7712

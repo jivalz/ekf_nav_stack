@@ -9,6 +9,7 @@
 #include <rclc/rclc.h>
 #include <rcl/error_handling.h>
 #include <rclc/executor.h>
+#include <rmw_microros/rmw_microros.h>
 #include <geometry_msgs/msg/twist.h>
 #include <nav_msgs/msg/odometry.h>
 #include <std_msgs/msg/float32_multi_array.h>
@@ -40,6 +41,7 @@ char  child_frame_id_str[] = "base_link";
 // ================= STATE STRUCTURES (Must be defined before prototypes) ======
 enum ControlMode {
   MODE_STOP,
+  MODE_VELOCITY_PI,
   MODE_RAW_PWM,
   MODE_INNER_RPM,      
   MODE_CASCADED_EKF    
@@ -64,24 +66,11 @@ struct WheelState {
   int appliedPwm = 0;
 };
 
-// Explicit prototype to prevent Arduino auto-prototype ordering error
+// Forward declaration of functions using custom struct
 float computeWheelPI(WheelState &w, bool isLeft, float dtSec);
 
 WheelState encL, encR;
 portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
-
-// ─── HIGH-SPEED / EXPANDED BUFFER SERIAL TRANSPORT ───────────────────────────
-// 1. Expand TX/RX ring buffers from 256B to 2048B so Odometry frames never block.
-// 2. Default to 115200 baud (set to 921600 if launching agent with -b 921600).
-#define MICROROS_BAUD_RATE 115200
-
-extern "C" bool arduino_transport_open(struct uxrCustomTransport * transport)
-{
-  Serial.setRxBufferSize(2048);
-  Serial.setTxBufferSize(2048);
-  Serial.begin(MICROROS_BAUD_RATE);
-  return true;
-}
 
 // ================= ROBOT PHYSICAL PARAMETERS =================
 #define WHEEL_RADIUS_M  0.0367f   // r: Calibrated wheel radius in metres
@@ -133,13 +122,11 @@ uint32_t imuSamplesInWindow = 0;
 float Kp = 0.8f;                  
 float Ki = 5.0f;                 
 #define INTEGRAL_MAX    60.0f     
-
-// Feedforward provides 95% of effort and PI smoothly closes the final 5%
-#define FF_TRIM  0.95f  
+#define FF_TRIM         0.95f  
 
 // ================= OUTER-LOOP EKF HEADING PD GAINS ===========
-float Kp_theta = 9.0f;            
-float Kd_theta = 0.3f;           
+float Kp_theta = 0.0f;            
+float Kd_theta = 0.0f;           
 #define MAX_W_CORR      2.0f      
 #define HEADING_DEADBAND_RAD 0.005f 
 
@@ -162,10 +149,9 @@ const float R_IMU_DELTA = 0.000005f;
 #define ZERO_TIMEOUT_US 150000    // 150ms timeout
 
 // ================= SAFETY WATCHDOG ===========================
-#define CMD_VEL_TIMEOUT_US 500000UL // Stop motors if no cmd_vel1 for 500ms
+#define CMD_VEL_TIMEOUT_US 500000UL // Stop motors if no /cmd_vel1 for 500ms
 volatile uint32_t lastCmdVelUs = 0;
 bool rosCmdActive = false;
-
 
 // Fused EKF Pose State
 float x_ekf = 0.0f;
@@ -193,6 +179,7 @@ uint32_t i2cFails = 0;
 
 // ─── ERROR LOOP ───────────────────────────────────────────────────────────────
 void error_loop() {
+  setMotors(0, 0);
   while (1) {
     digitalWrite(LED_PIN, HIGH); delay(100);
     digitalWrite(LED_PIN, LOW);  delay(100);
@@ -221,7 +208,7 @@ float getFeedforwardPWM_L(float targetRpm) {
   }
 
   pwm *= FF_TRIM;
-  if (pwm < 7.0f) pwm = 7.0f; // Ensure breakaway clearance
+  if (pwm < 7.0f) pwm = 7.0f;
   return (targetRpm > 0.0f) ? pwm : -pwm;
 }
 
@@ -239,7 +226,7 @@ float getFeedforwardPWM_R(float targetRpm) {
   }
 
   pwm *= FF_TRIM;
-  if (pwm < 11.0f) pwm = 11.0f; // Ensure breakaway clearance
+  if (pwm < 11.0f) pwm = 11.0f;
   return (targetRpm > 0.0f) ? pwm : -pwm;
 }
 
@@ -332,29 +319,39 @@ void initMpu() {
   delay(100);
 }
 
+// Low-jitter hardware interrupt with 100 Hz software polling fallback
 bool newSample(uint32_t &tUs) {
   uint32_t t, c;
   portENTER_CRITICAL(&imuMux);
   t = isrTimeUs;
   c = isrCount;
   portEXIT_CRITICAL(&imuMux);
-  if (c == handledCount) return false;
-  handledCount = c;
-  tUs = t;
-  return true;
+  if (c != handledCount) {
+    handledCount = c;
+    tUs = t;
+    return true;
+  }
+  // Software polling fallback (100 Hz / 10ms) if hardware INT pin is not connected
+  uint32_t now = micros();
+  if ((now - lastSampleUs) >= 10000UL) {
+    tUs = now;
+    return true;
+  }
+  return false;
 }
 
 void calibrateGyro() {
-  while (true) {
-    // Blink LED to indicate calibration active (keep robot still!)
+  int attempts = 0;
+  while (attempts++ < 5) {
     digitalWrite(LED_PIN, HIGH);
-    delay(400);
+    delay(200);
     digitalWrite(LED_PIN, LOW);
-    delay(400);
+    delay(200);
 
     double sum[3] = {0, 0, 0}, sumSq[3] = {0, 0, 0};
     int n = 0;
-    while (n < CAL_SAMPLES) {
+    uint32_t startCalUs = micros();
+    while (n < CAL_SAMPLES && (micros() - startCalUs) < 8000000UL) {
       uint32_t t;
       if (newSample(t)) {
         float v[6];
@@ -368,6 +365,7 @@ void calibrateGyro() {
         }
       }
     }
+    if (n == 0) continue;
     float stdMax = 0;
     for (int i = 0; i < 3; i++) {
       float mean = sum[i] / n;
@@ -376,8 +374,8 @@ void calibrateGyro() {
       gyroBias[i] = mean;
       if (sd > stdMax) stdMax = sd;
     }
-    if (stdMax < 0.5f) {
-      return; // Gyro calibration complete
+    if (stdMax < 0.5f || attempts >= 5) {
+      return;
     }
   }
 }
@@ -445,34 +443,49 @@ void resetEkfState() {
 }
 
 // ─── micro-ROS COMMAND VELOCITY CALLBACK ──────────────────────────────────────
-// Receives geometry_msgs/Twist from /cmd_vel1 (published by teleop.cpp)
-//   linear.x  = vb [m/s]
-//   angular.z = wb [rad/s]
 void cmd_vel_callback(const void *msgin)
 {
   const geometry_msgs__msg__Twist *msg =
       (const geometry_msgs__msg__Twist *)msgin;
 
-  cmdVb = (float)msg->linear.x;
-  cmdWb = (float)msg->angular.z;
+  float vb = (float)msg->linear.x;
+  float wb = (float)msg->angular.z;
 
   lastCmdVelUs = micros();
   rosCmdActive = true;
 
-  if (currentMode != MODE_CASCADED_EKF) {
-    targetThetaRad = theta_ekf;
-    encL.integralTerm = 0.0f;
-    encR.integralTerm = 0.0f;
+  // Deadband: cleanly stop motors if joystick is released
+  if (fabsf(vb) < 0.005f && fabsf(wb) < 0.005f) {
+    stopAll();
+    return;
   }
-  currentMode = MODE_CASCADED_EKF;
+
+  // Differential drive kinematics: (vb, wb) -> wheel linear velocities
+  // v_left  = vb - (L/2) * wb
+  // v_right = vb + (L/2) * wb
+  float vL = vb - (0.5f * TRACK_WIDTH_M * wb);
+  float vR = vb + (0.5f * TRACK_WIDTH_M * wb);
+
+  // Wheel linear velocity -> target RPM = (v / 2πr) * 60
+  float newRpmL = (vL / (2.0f * PI * WHEEL_RADIUS_M)) * 60.0f;
+  float newRpmR = (vR / (2.0f * PI * WHEEL_RADIUS_M)) * 60.0f;
+
+  // Clear integral term on direction reversal to eliminate sluggish lag or overshooting
+  if ((newRpmL * encL.targetRpm) < 0.0f) encL.integralTerm = 0.0f;
+  if ((newRpmR * encR.targetRpm) < 0.0f) encR.integralTerm = 0.0f;
+
+  encL.targetRpm = newRpmL;
+  encR.targetRpm = newRpmR;
+  cmdVb = vb;
+  cmdWb = wb;
+  currentMode    = MODE_VELOCITY_PI;
 }
 
 // -------------------- MAIN SETUP --------------------
 void setup() {
   pinMode(LED_PIN, OUTPUT);
-  digitalWrite(LED_PIN, HIGH); // LED ON during hardware init & calibration
+  digitalWrite(LED_PIN, HIGH);
 
-  // Encoder inputs
   pinMode(M1_ENC_A, INPUT_PULLUP);
   pinMode(M1_ENC_B, INPUT_PULLUP);
   pinMode(M2_ENC_A, INPUT_PULLUP);
@@ -481,11 +494,9 @@ void setup() {
   attachInterrupt(digitalPinToInterrupt(M1_ENC_A), isrMotor1, RISING);
   attachInterrupt(digitalPinToInterrupt(M2_ENC_A), isrMotor2, RISING);
 
-  // Motor direction pins
   pinMode(M1_DIR_PIN, OUTPUT);
   pinMode(M2_DIR_PIN, OUTPUT);
 
-  // PWM setup
   #if ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)
     ledcAttach(M1_PWM_PIN, PWM_FREQ, PWM_RES);
     ledcAttach(M2_PWM_PIN, PWM_FREQ, PWM_RES);
@@ -498,39 +509,43 @@ void setup() {
 
   stopAll();
 
-  // IMU I2C setup
   Wire.begin(SDA_PIN, SCL_PIN);
   Wire.setClock(100000);
 
   uint8_t who = 0;
   readRegs(REG_WHO_AM_I, &who, 1);
   if (who != 0x70 && who != 0x71 && who != 0x68) {
-    error_loop(); // MPU not found
+    error_loop();
   }
 
   pinMode(INT_PIN, INPUT_PULLDOWN);
   attachInterrupt(digitalPinToInterrupt(INT_PIN), onImuInt, RISING);
   initMpu();
-
-  delay(200);
-  if (isrCount == 0) {
-    error_loop(); // No INT pulses on GPIO19
-  }
+  delay(100);
 
   // Calibrate Gyro (keep robot still on floor)
   calibrateGyro();
 
   uint32_t t;
-  while (!newSample(t)) {}
+  while (!newSample(t)) { delay(1); }
   lastSampleUs = t;
   resetEkfState();
 
   // ── micro-ROS Transports & Node Init ────────────────────────────────────────
+  // Expand HardwareSerial ring buffers BEFORE set_microros_transports()
+  Serial.setRxBufferSize(2048);
+  Serial.setTxBufferSize(2048);
   set_microros_transports();
-  delay(1000); // Wait for micro-ROS agent connection
+  delay(500);
 
   allocator = rcl_get_default_allocator();
-  RCCHECK(rclc_support_init(&support, 0, NULL, &allocator));
+
+  // Retry agent handshake until micro_ros_agent is started (prevents fatal error_loop hang)
+  while (rclc_support_init(&support, 0, NULL, &allocator) != RCL_RET_OK) {
+    digitalWrite(LED_PIN, HIGH); delay(250);
+    digitalWrite(LED_PIN, LOW);  delay(250);
+  }
+
   RCCHECK(rclc_node_init_default(&node, "drive_ctrl", "", &support));
 
   // Subscriber: /cmd_vel1
@@ -539,7 +554,7 @@ void setup() {
       ROSIDL_GET_MSG_TYPE_SUPPORT(geometry_msgs, msg, Twist),
       "/cmd_vel1"));
 
-  // Publishers: /odom1, /reference_rpm, /actual_rpm
+  // Publishers: Use default Reliable QoS so ros2 topic echo and RViz receive messages immediately!
   RCCHECK(rclc_publisher_init_default(
       &odom_pub, &node,
       ROSIDL_GET_MSG_TYPE_SUPPORT(nav_msgs, msg, Odometry),
@@ -565,6 +580,12 @@ void setup() {
   odom_msg.child_frame_id.size      = strlen(child_frame_id_str);
   odom_msg.child_frame_id.capacity  = strlen(child_frame_id_str) + 1;
 
+  // Zero-initialize 6x6 covariance; 2D EKF dynamically populates x, y, yaw in Step E
+  memset(odom_msg.pose.covariance, 0, sizeof(odom_msg.pose.covariance));
+  memset(odom_msg.twist.covariance, 0, sizeof(odom_msg.twist.covariance));
+  odom_msg.twist.covariance[0]  = 0.001; // Var(vx)
+  odom_msg.twist.covariance[35] = 0.001; // Var(wz)
+
   memset(&ref_rpm_msg, 0, sizeof(ref_rpm_msg));
   ref_rpm_msg.data.data     = ref_rpm_data;
   ref_rpm_msg.data.size     = 2;
@@ -586,15 +607,15 @@ void setup() {
   encR.prevSyncUs  = now;
   lastCmdVelUs     = now;
 
-  digitalWrite(LED_PIN, LOW); // ✅ Node ready & active
+  digitalWrite(LED_PIN, LOW); // Node ready & active
 }
 
 // -------------------- MAIN LOOP --------------------
 void loop() {
-  // 1. Pump micro-ROS executor (1 ms timeout avoids stalling CPU)
+  // 1. Pump micro-ROS executor
   RCSOFTCHECK(rclc_executor_spin_some(&executor, RCL_MS_TO_NS(1)));
 
-  // 2. Safety watchdog — stop if /cmd_vel1 goes silent
+  // 2. Safety watchdog — stop if /cmd_vel1 goes silent for >500ms
   if (rosCmdActive && (micros() - lastCmdVelUs) > CMD_VEL_TIMEOUT_US) {
     stopAll();
   }
@@ -750,12 +771,22 @@ void loop() {
       W_body    = dTheta_odom / dtSec;
     }
 
-    // STEP D: CASCADED OUTER-LOOP EKF HEADING PD + INNER-LOOP WHEEL PI
-    if (currentMode == MODE_CASCADED_EKF) {
-      targetThetaRad = wrapToPi(targetThetaRad + (cmdWb * dtSec));
+    // STEP D: MOTOR SPEED CONTROL LAW (Direct velocity PI for smooth, responsive teleop)
+    if (currentMode == MODE_VELOCITY_PI || currentMode == MODE_INNER_RPM) {
+      float uL = computeWheelPI(encL, true, dtSec);
+      float uR = computeWheelPI(encR, false, dtSec);
+      setMotors((int)roundf(uL), (int)roundf(uR));
+    }
+    else if (currentMode == MODE_CASCADED_EKF) {
+      float errTheta = 0.0f;
+      if (fabsf(cmdWb) < 0.005f) {
+        errTheta = wrapToPi(targetThetaRad - theta_ekf);
+      } else {
+        targetThetaRad = theta_ekf;
+        errTheta = 0.0f;
+      }
 
-      float errTheta = wrapToPi(targetThetaRad - theta_ekf);
-      float errW     = cmdWb - W_body;
+      float errW = cmdWb - W_body;
 
       if (fabsf(cmdVb) < 0.005f && fabsf(cmdWb) < 0.005f && fabsf(errTheta) < HEADING_DEADBAND_RAD) {
         encL.targetRpm = 0.0f;
@@ -775,21 +806,15 @@ void loop() {
       float uR = computeWheelPI(encR, false, dtSec);
       setMotors((int)roundf(uL), (int)roundf(uR));
     }
-    else if (currentMode == MODE_INNER_RPM) {
-      float uL = computeWheelPI(encL, true, dtSec);
-      float uR = computeWheelPI(encR, false, dtSec);
-      setMotors((int)roundf(uL), (int)roundf(uR));
-    }
 
     // ------------------------------------------------------------------
-    // STEP E: micro-ROS TELEMETRY PUBLISHING AT 10 Hz (every 5th loop tick)
+    // STEP E: micro-ROS TELEMETRY PUBLISHING (10 Hz)
     // ------------------------------------------------------------------
     static uint8_t pub_count = 0;
     if (++pub_count >= 5) {
       pub_count = 0;
 
-      // 1. Publish Fused EKF Odometry (/odom1)
-      odom_msg.header.stamp.sec = (int32_t)(currentTimeUs / 1000000UL);
+      odom_msg.header.stamp.sec     = (int32_t)(currentTimeUs / 1000000UL);
       odom_msg.header.stamp.nanosec = (uint32_t)((currentTimeUs % 1000000UL) * 1000UL);
 
       odom_msg.pose.pose.position.x = x_ekf;
@@ -800,7 +825,7 @@ void loop() {
       odom_msg.pose.pose.orientation.z = sinf(theta_ekf * 0.5f);
       odom_msg.pose.pose.orientation.w = cosf(theta_ekf * 0.5f);
 
-      // Populate 6x6 pose covariance matrix from real-time 3x3 EKF state covariance P
+      // 6x6 pose covariance mapped directly from real-time 3x3 EKF state covariance P
       odom_msg.pose.covariance[0]  = P[0][0]; // Var(x)
       odom_msg.pose.covariance[1]  = P[0][1]; // Cov(x, y)
       odom_msg.pose.covariance[5]  = P[0][2]; // Cov(x, yaw)
@@ -816,12 +841,12 @@ void loop() {
 
       RCSOFTCHECK(rcl_publish(&odom_pub, &odom_msg, NULL));
 
-      // 2. Publish Reference RPM (/reference_rpm): [Left, Right]
+      // Publish Reference RPM (/reference_rpm): [Left, Right]
       ref_rpm_data[0] = encL.targetRpm;
       ref_rpm_data[1] = encR.targetRpm;
       RCSOFTCHECK(rcl_publish(&ref_rpm_pub, &ref_rpm_msg, NULL));
 
-      // 3. Publish Actual Measured RPM (/actual_rpm): [Left, Right]
+      // Publish Actual Measured RPM (/actual_rpm): [Left, Right]
       act_rpm_data[0] = encL.rpm_MT;
       act_rpm_data[1] = encR.rpm_MT;
       RCSOFTCHECK(rcl_publish(&act_rpm_pub, &act_rpm_msg, NULL));
@@ -834,4 +859,3 @@ void loop() {
     prevSampleTimeUs = currentTimeUs;
   }
 }
-
